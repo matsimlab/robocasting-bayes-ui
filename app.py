@@ -5,9 +5,10 @@ Provides experiment management, prediction, and Bayesian optimization for dimens
 in additive manufacturing of ceramic structures.
 
 Main Components:
-    - Data Explorer: View/archive experimental records with visualization
+    - Data Explorer: View/archive experimental records, manage batches, visualization
     - Predictions: GPR predictions with 95% confidence intervals and CV metrics
     - Next Experiment: Bayesian optimization for parameter selection (single point or design space)
+    - Model Comparison: Leave-one-out comparison of single-batch vs multi-fidelity models
     - Add New Data: Manual data entry with validation and suggestion linking
     - Optimization History: Track all suggestions and export history
 
@@ -16,6 +17,11 @@ Methodology:
     Bayesian optimization to minimize mismatch between target and predicted dimensions.
     Optimizes only 3 parameters (nozzle speed, extrusion multiplier, layer count) based on
     feature importance analysis from companion ML study.
+
+    Experiments are grouped in batches (ink material / powder). Models are trained either
+    within the target batch (single batch) or across two batches with a two-level AR1
+    multi-fidelity model: many cheap low-fidelity experiments (e.g. SiO2) inform a few
+    expensive high-fidelity ones (e.g. MoSi2). The model is chosen in the sidebar.
 
 Author: Nazarii Mediukh
 Institution: Institute for Problems of Materials Science, NASU
@@ -37,9 +43,13 @@ st.set_page_config(
 # Import modules
 from database import init_db, get_data, get_data_for_display, add_data_point, delete_data_point, \
     delete_multiple_data_points, get_suggested_experiments, get_suggested_experiments_for_dropdown, get_suggestion_by_id, \
-    archive_data_point, unarchive_data_point, archive_multiple_data_points
+    archive_data_point, unarchive_data_point, archive_multiple_data_points, get_batches, add_batch, update_batch, \
+    assign_experiments_to_batch
 from models import train_gpr_models, make_prediction
-from visualization import create_scatter_plot, create_summary_stats
+from multi_fidelity import train_multi_fidelity_models, compare_single_vs_multi, learning_curve, MIN_HIGH_POINTS, \
+    MIN_LOW_POINTS
+from visualization import create_scatter_plot, create_summary_stats, create_loo_plot, create_learning_curve_plot, \
+    create_fidelity_plot
 from utils import add_custom_css, validate_new_data_point
 from auth import login_page, show_logout_button, show_user_management
 from next_point import suggest_next_experiment, suggest_design_space_exploration
@@ -78,6 +88,132 @@ if not login_page():
     st.stop()
 
 
+PAGES = ["Data Explorer", "Predictions", "Next Experiment", "Model Comparison", "Add New Data",
+         "Optimization History"]
+SINGLE_BATCH = "Single batch"
+MULTI_FIDELITY = "Multi-fidelity"
+MODEL_TYPES = {SINGLE_BATCH: "single_batch", MULTI_FIDELITY: "multi_fidelity"}
+
+
+def show_model_setup():
+    """Sidebar controls choosing the model used by the Predictions and Next Experiment pages.
+
+    Returns a dict with target_batch_id, low_batch_id (None for single batch), mode and batch names.
+    """
+    batches = get_batches()
+    names = {int(i): name for i, name in zip(batches['id'], batches['name'])}
+    counts = {int(i): int(n) for i, n in zip(batches['id'], batches['active_count'])}
+    ids = list(names)
+
+    # Initialize widget state before the widgets are created (no index= so callbacks can set it)
+    if st.session_state.get('target_batch_id') not in ids:
+        st.session_state.target_batch_id = ids[-1]
+    others = [i for i in ids if i != st.session_state.target_batch_id]
+    if st.session_state.get('model_mode') not in MODEL_TYPES or not others:
+        st.session_state.model_mode = SINGLE_BATCH
+
+    def batch_label(batch_id):
+        return f"{names[batch_id]} ({counts[batch_id]} exp.)"
+
+    st.sidebar.divider()
+    st.sidebar.subheader("🧪 Model Setup")
+    st.sidebar.selectbox("Target batch", ids, format_func=batch_label, key="target_batch_id",
+                         help="Batch that predictions and suggestions are made for")
+    others = [i for i in ids if i != st.session_state.target_batch_id]
+    st.sidebar.radio("Model", list(MODEL_TYPES), key="model_mode", disabled=not others,
+                     help="Single batch: GPR trained on the target batch only. "
+                          "Multi-fidelity: a low-fidelity batch (many cheap experiments) informs "
+                          "the target batch through a two-level AR1 model.")
+
+    low_batch_id = None
+    if not others:
+        st.sidebar.caption("Create a second batch in Data Explorer to enable multi-fidelity.")
+    elif st.session_state.model_mode == MULTI_FIDELITY:
+        if st.session_state.get('low_batch_id') not in others:
+            st.session_state.low_batch_id = others[0]
+        st.sidebar.selectbox("Low-fidelity batch", others, format_func=batch_label, key="low_batch_id",
+                             help="Cheap batch used as the low-fidelity level, e.g. a SiO2 proxy ink")
+        low_batch_id = st.session_state.low_batch_id
+
+    return {
+        'mode': st.session_state.model_mode,
+        'target_batch_id': st.session_state.target_batch_id,
+        'target_batch_name': names[st.session_state.target_batch_id],
+        'low_batch_id': low_batch_id,
+        'low_batch_name': names.get(low_batch_id),
+        'batch_names': names
+    }
+
+
+def model_label(setup):
+    """Short description of the active model"""
+    if setup['mode'] == MULTI_FIDELITY:
+        return f"Multi-fidelity: {setup['low_batch_name']} → {setup['target_batch_name']}"
+    return f"Single batch: {setup['target_batch_name']}"
+
+
+def load_active_models(setup):
+    """Train the model chosen in the sidebar.
+
+    Returns (target_data, low_data, (width_model, height_model, info), error); low_data is None
+    for the single-batch model and error is a message if training was not possible.
+    """
+    data = get_data(batch_id=setup['target_batch_id'])
+    if setup['mode'] == MULTI_FIDELITY:
+        low_data = get_data(batch_id=setup['low_batch_id'])
+        width_model, height_model, info = train_multi_fidelity_models(low_data, data)
+        return data, low_data, (width_model, height_model, info), info.get('error')
+
+    result = train_gpr_models(data)
+    if result is None or result[0] is None or result[1] is None:
+        return data, None, result, "Failed to train models. Please check the data and try clearing the cache."
+    return data, None, result, None
+
+
+def use_batch_pair(low_batch_id, target_batch_id):
+    """Callback: switch the sidebar model setup to multi-fidelity with the given batches"""
+    st.session_state.target_batch_id = target_batch_id
+    st.session_state.model_mode = MULTI_FIDELITY
+    st.session_state.low_batch_id = low_batch_id
+
+
+def show_prediction_results(prediction, heading):
+    """Display prediction results with confidence intervals and model details"""
+    st.subheader(heading)
+    if prediction.get('model_label'):
+        st.caption(f"Model: {prediction['model_label']}")
+
+    result_col1, result_col2 = st.columns(2)
+
+    for result_col, target, scale in ((result_col1, 'width', 10.0), (result_col2, 'height', 5.0)):
+        with result_col:
+            st.metric(f"Predicted Avg {target.title()}", f"{prediction[target]:.2f} mm")
+            st.metric(f"{target.title()} Uncertainty", f"±{prediction[f'{target}_uncertainty']:.3f} mm")
+
+            # Create a simple visualization with confidence interval
+            value_range = (prediction[target] - prediction[f'{target}_uncertainty'],
+                           prediction[target] + prediction[f'{target}_uncertainty'])
+            st.markdown("**95% Confidence Interval:**")
+            # Use a normalized progress bar (clamp to 0-1 range)
+            st.progress(min(1.0, max(0.0, prediction[target] / scale)))  # Normalize to reasonable range
+            st.markdown(f"**Range:** {value_range[0]:.2f} mm to {value_range[1]:.2f} mm")
+
+    # Display model information
+    with st.expander("Model Details"):
+        for target in ('width', 'height'):
+            st.subheader(f"{target.title()} Model")
+            st.markdown("**Kernel:**")
+            st.code(prediction[f'{target}_model_kernel'])
+            st.markdown("**Hyperparameters:**")
+            st.code(
+                f"alpha: {prediction[f'{target}_model_alpha']:.10f} (noise level)\n"
+                f"normalize_y: {prediction[f'{target}_model_normalize_y']}")
+
+    # Add option to transfer these parameters to the "Add New Data" tab
+    st.subheader("Use these parameters for a new experiment")
+    st.button("Transfer to Add New Data", on_click=store_params_for_form)
+
+
 # Function to store prediction parameters for add_data form
 def store_params_for_form():
     st.session_state.stored_temp = st.session_state.temp_input
@@ -87,6 +223,7 @@ def store_params_for_form():
     st.session_state.stored_layer_width = st.session_state.layer_width_input
     st.session_state.stored_nozzle_speed = st.session_state.nozzle_speed_input
     st.session_state.stored_extrusion_multiplier = st.session_state.extrusion_multiplier_input
+    st.session_state.stored_batch_id = st.session_state.target_batch_id
     st.session_state.show_add_data = True
     st.session_state.prefilled_from_prediction = True  # Flag to indicate source
     # Update sidebar selection
@@ -103,6 +240,7 @@ def store_suggestion_params_for_form(suggestion_id):
     st.session_state.stored_layer_width = next_point['slicer_layer_width']
     st.session_state.stored_nozzle_speed = next_point['slicer_nozzle_speed']
     st.session_state.stored_extrusion_multiplier = next_point['slicer_extrusion_multiplier']
+    st.session_state.stored_batch_id = next_point.get('batch_id')
     st.session_state.selected_suggestion_id = suggestion_id
     st.session_state.prefilled_from_suggestion = True
     st.session_state.show_add_data = True
@@ -118,6 +256,7 @@ def store_history_suggestion_params_for_form(suggestion_data, suggestion_id):
     st.session_state.stored_layer_width = suggestion_data['slicer_layer_width']
     st.session_state.stored_nozzle_speed = suggestion_data['slicer_nozzle_speed']
     st.session_state.stored_extrusion_multiplier = suggestion_data['slicer_extrusion_multiplier']
+    st.session_state.stored_batch_id = suggestion_data.get('batch_id')
     st.session_state.selected_suggestion_id = suggestion_id
     st.session_state.prefilled_from_suggestion = True
     st.session_state.show_add_data = True
@@ -125,11 +264,12 @@ def store_history_suggestion_params_for_form(suggestion_data, suggestion_id):
 
 
 # Add sidebar navigation - use the saved state for the default value
-page = st.sidebar.radio("Navigation", ["Data Explorer", "Predictions", "Next Experiment", "Add New Data", "Optimization History"],
-                        index=["Data Explorer", "Predictions", "Next Experiment", "Add New Data", "Optimization History"].index(
-                            st.session_state.sidebar_page) if st.session_state.sidebar_page in 
-                            ["Data Explorer", "Predictions", "Next Experiment", "Add New Data", "Optimization History"] else 0,
+page = st.sidebar.radio("Navigation", PAGES,
+                        index=PAGES.index(st.session_state.sidebar_page) if st.session_state.sidebar_page in PAGES else 0,
                         key="navigation")
+
+# Model used by Predictions and Next Experiment
+setup = show_model_setup()
 
 # Add user management to bottom of sidebar
 show_user_management()
@@ -154,7 +294,7 @@ if page == "Data Explorer":
     st.header("Dataset")
     
     # Add controls row
-    controls_col1, controls_col2 = st.columns([1, 3])
+    controls_col1, controls_col2, controls_col3 = st.columns([1, 1, 2])
     
     with controls_col1:
         # Add a button to clear cache and reload data if there are issues
@@ -163,6 +303,15 @@ if page == "Data Explorer":
             st.rerun()
     
     with controls_col2:
+        # Filter by batch
+        explorer_batch_id = st.selectbox(
+            "Batch",
+            [None] + list(setup['batch_names']),
+            format_func=lambda i: "All batches" if i is None else setup['batch_names'][i],
+            key="explorer_batch_id"
+        )
+
+    with controls_col3:
         # Toggle to show/hide archived records
         show_archived = st.checkbox(
             "Show archived records", 
@@ -174,7 +323,8 @@ if page == "Data Explorer":
             st.rerun()
 
     # Load data with archived filter
-    full_data, display_data = get_data_for_display(include_archived=st.session_state.show_archived)
+    full_data, display_data = get_data_for_display(include_archived=st.session_state.show_archived,
+                                                   batch_id=explorer_batch_id)
 
     # Handle data and archiving
     if not full_data.empty:
@@ -264,6 +414,66 @@ if page == "Data Explorer":
     else:
         st.info("No data available. Add data points to see the dataset.")
 
+    # Batch management - batches group experiments printed with the same ink
+    with st.expander("Manage Batches"):
+        st.info("ℹ️ A batch groups experiments printed with the same ink (material, powder, particle size). "
+                "Models are trained within the target batch, or across two batches with multi-fidelity.")
+        batches = get_batches()
+        st.dataframe(
+            batches.rename(columns={'name': 'Name', 'description': 'Description', 'created_at': 'Created',
+                                    'active_count': 'Active', 'archived_count': 'Archived'}).drop(columns='id'),
+            use_container_width=True, hide_index=True
+        )
+
+        create_tab, edit_tab, move_tab = st.tabs(["➕ New Batch", "✏️ Edit Batch", "↔️ Move Experiments"])
+
+        with create_tab:
+            with st.form("new_batch_form", clear_on_submit=True):
+                new_batch_name = st.text_input("Name", placeholder="e.g. MoSi2, d50 = 2 µm")
+                new_batch_description = st.text_area("Description (optional)",
+                                                     placeholder="Material, powder supplier, particle size, binder...")
+                if st.form_submit_button("Create Batch", type="primary"):
+                    try:
+                        add_batch(new_batch_name, new_batch_description or None)
+                        st.success(f"Created batch '{new_batch_name.strip()}'")
+                        st.rerun()
+                    except ValueError as e:
+                        st.error(str(e))
+
+        with edit_tab:
+            edit_batch_id = st.selectbox("Batch to edit", list(setup['batch_names']),
+                                         format_func=lambda i: setup['batch_names'][i], key="edit_batch_id")
+            edit_row = batches[batches['id'] == edit_batch_id].iloc[0]
+            with st.form("edit_batch_form"):
+                edited_name = st.text_input("Name", value=edit_row['name'])
+                edited_description = st.text_area("Description", value=edit_row['description'] or "")
+                if st.form_submit_button("Save Changes", type="primary"):
+                    try:
+                        update_batch(edit_batch_id, edited_name, edited_description or None)
+                        st.success("Batch updated")
+                        st.rerun()
+                    except ValueError as e:
+                        st.error(str(e))
+
+        with move_tab:
+            if not full_data.empty:
+                move_labels = {
+                    row['id']: f"Row {idx + 1} [{row['batch']}]: Speed={row['slicer_nozzle_speed']}, "
+                               f"Mult={row['slicer_extrusion_multiplier']}, Width={row['width_1']:.2f}mm"
+                    for idx, row in full_data.iterrows()
+                }
+                ids_to_move = st.multiselect("Experiments to move (from the table above):", list(move_labels),
+                                             format_func=lambda i: move_labels[i], key="move_ids")
+                move_destination = st.selectbox("Destination batch", list(setup['batch_names']),
+                                                format_func=lambda i: setup['batch_names'][i], key="move_destination")
+                if st.button("Move Experiments", type="primary", disabled=not ids_to_move):
+                    moved = assign_experiments_to_batch(ids_to_move, move_destination)
+                    st.success(f"Moved {moved} experiment(s) to '{setup['batch_names'][move_destination]}'")
+                    st.session_state.prediction = None
+                    st.rerun()
+            else:
+                st.info("No experiments in the current view.")
+
     # Display data summary (only for active records)
     st.header("Data Summary (Active Records Only)")
     active_data = full_data[full_data['archived'] == 0] if 'archived' in full_data.columns and not full_data.empty else full_data
@@ -282,20 +492,21 @@ if page == "Data Explorer":
 
         # Visualization section
         st.header("Data Visualization (Active Records Only)")
+        batch_color = "batch" if explorer_batch_id is None else None
 
         viz_col1, viz_col2 = st.columns(2)
 
         with viz_col1:
             # Width vs Temperature scatter plot
             st.plotly_chart(
-                create_scatter_plot(active_data, "temp", "width_1", "Width vs Temperature"),
+                create_scatter_plot(active_data, "temp", "width_1", "Width vs Temperature", color=batch_color),
                 use_container_width=True
             )
 
         with viz_col2:
             # Height vs Temperature scatter plot
             st.plotly_chart(
-                create_scatter_plot(active_data, "temp", "height_1", "Height vs Temperature"),
+                create_scatter_plot(active_data, "temp", "height_1", "Height vs Temperature", color=batch_color),
                 use_container_width=True
             )
 
@@ -309,7 +520,8 @@ if page == "Data Explorer":
                     full_data,
                     "slicer_extrusion_multiplier",
                     "width_1",
-                    "Width vs Extrusion Multiplier"
+                    "Width vs Extrusion Multiplier",
+                    color=batch_color
                 ),
                 use_container_width=True
             )
@@ -321,24 +533,27 @@ if page == "Data Explorer":
                     full_data,
                     "slicer_extrusion_multiplier",
                     "height_1",
-                    "Height vs Extrusion Multiplier"
+                    "Height vs Extrusion Multiplier",
+                    color=batch_color
                 ),
                 use_container_width=True
             )
 
 elif page == "Predictions":
     st.header("Gaussian Process Regression Predictions")
+    st.caption(f"Model: **{model_label(setup)}** (change in the sidebar)")
     
     # Add a button to clear cache and reload data if there are issues
     if st.button("🔄 Clear Model Cache & Reload", help="Use this if you're experiencing model training issues"):
         st.cache_resource.clear()
+        st.cache_data.clear()
         st.rerun()
 
-    # Load data - use the full data with IDs for model training
-    data = get_data()
+    # Load data of the target batch - use the full data with IDs for model training
+    data = get_data(batch_id=setup['target_batch_id'])
 
     if not data.empty:
-        st.success(f"Loaded {len(data)} records for training")
+        st.success(f"Loaded {len(data)} records of batch '{setup['target_batch_name']}' for training")
         
         # Display data summary
         st.write("**Data Overview:**")
@@ -363,59 +578,76 @@ elif page == "Predictions":
         
         try:
             # Train models with CV evaluation
-            result = train_gpr_models(data)
-            
-            if result is None or result[0] is None or result[1] is None:
-                st.error("Failed to train models. Please check the data and try clearing the cache.")
-                st.stop()
-            
-            width_model, height_model, cv_metrics = result
-            
+            data, low_data, (width_model, height_model, cv_metrics), error = load_active_models(setup)
+            comparison = compare_single_vs_multi(low_data, data) if low_data is not None and not error else None
+        except Exception as e:
+            st.error(f"Error training models: {str(e)}")
+            st.write("Try clearing the cache and reloading the data.")
+            st.stop()
+
+        if error:
+            st.error(error)
+            st.stop()
+
+        if low_data is None:
             # Display cross-validation metrics
-            st.subheader("📊 Model Performance (5-Fold Cross-Validation)")
-            
+            if cv_metrics['n_folds'] == cv_metrics['n_samples']:
+                st.subheader("📊 Model Performance (Leave-One-Out Cross-Validation)")
+            else:
+                st.subheader(f"📊 Model Performance ({cv_metrics['n_folds']}-Fold Cross-Validation)")
+
             metric_col1, metric_col2 = st.columns(2)
-            
-            with metric_col1:
-                st.markdown("**Width Prediction Model**")
-                st.metric(
-                    "Mean Absolute Error (MAE)",
-                    f"{cv_metrics['width']['mae_mean']:.4f} mm",
-                    delta=f"±{cv_metrics['width']['mae_std']:.4f} mm",
-                    delta_color="off"
-                )
-                st.metric(
-                    "R² Score",
-                    f"{cv_metrics['width']['r2_mean']:.4f}",
-                    delta=f"±{cv_metrics['width']['r2_std']:.4f}",
-                    delta_color="off"
-                )
-            
-            with metric_col2:
-                st.markdown("**Height Prediction Model**")
-                st.metric(
-                    "Mean Absolute Error (MAE)",
-                    f"{cv_metrics['height']['mae_mean']:.4f} mm",
-                    delta=f"±{cv_metrics['height']['mae_std']:.4f} mm",
-                    delta_color="off"
-                )
-                st.metric(
-                    "R² Score",
-                    f"{cv_metrics['height']['r2_mean']:.4f}",
-                    delta=f"±{cv_metrics['height']['r2_std']:.4f}",
-                    delta_color="off"
-                )
-            
+
+            for metric_col, target in ((metric_col1, 'width'), (metric_col2, 'height')):
+                with metric_col:
+                    st.markdown(f"**{target.title()} Prediction Model**")
+                    st.metric(
+                        "Mean Absolute Error (MAE)",
+                        f"{cv_metrics[target]['mae_mean']:.4f} mm",
+                        delta=f"±{cv_metrics[target]['mae_std']:.4f} mm",
+                        delta_color="off"
+                    )
+                    st.metric(
+                        "R² Score",
+                        f"{cv_metrics[target]['r2_mean']:.4f}",
+                        delta=f"±{cv_metrics[target]['r2_std']:.4f}",
+                        delta_color="off"
+                    )
+
             st.info(
                 f"📝 **Evaluation Details:** Performance evaluated using {cv_metrics['n_folds']}-fold "
                 f"cross-validation on {cv_metrics['n_samples']} samples. "
                 f"MAE represents average prediction error in mm. R² represents proportion of variance explained (0-1, higher is better)."
             )
-            
-        except Exception as e:
-            st.error(f"Error training models: {str(e)}")
-            st.write("Try clearing the cache and reloading the data.")
-            st.stop()
+        else:
+            st.subheader("📊 Multi-Fidelity Model")
+            st.write(f"- Low-fidelity batch **{setup['low_batch_name']}**: {cv_metrics['n_low']} experiments")
+            st.write(f"- Target batch **{setup['target_batch_name']}**: {cv_metrics['n_high']} experiments")
+
+            metric_col1, metric_col2 = st.columns(2)
+            for metric_col, target in ((metric_col1, 'width'), (metric_col2, 'height')):
+                target_metrics = comparison[target]['metrics']
+                with metric_col:
+                    st.markdown(f"**{target.title()} Prediction Model**")
+                    st.metric("Scale factor ρ", f"{cv_metrics['rho'][target]:.3f}",
+                              help="f_target(x) = ρ · f_low(x) + δ(x). ρ near 0: the low batch carries "
+                                   "little information about the target batch.")
+                    st.metric(
+                        "Leave-one-out MAE",
+                        f"{target_metrics['multi']['mae']:.4f} mm",
+                        delta=f"{target_metrics['multi']['mae'] - target_metrics['single']['mae']:+.4f} mm "
+                              f"vs single batch",
+                        delta_color="inverse"
+                    )
+
+            st.info(
+                "📝 **Evaluation Details:** Leave-one-out over the target batch. In each fold the held-out "
+                "target experiment is excluded; the multi-fidelity model always keeps the full low-fidelity "
+                "batch. See **Model Comparison** for interval coverage, plots and the learning curve."
+            )
+
+        # Input ranges cover both batches for the multi-fidelity model
+        range_data = data if low_data is None else pd.concat([low_data, data])
 
         # Prediction form
         st.subheader("Enter Parameters")
@@ -424,32 +656,32 @@ elif page == "Predictions":
 
         with col1:
             temp = st.number_input("Temperature (°C)",
-                                   min_value=float(data['temp'].min() - 1),
-                                   max_value=float(data['temp'].max() + 1),
+                                   min_value=float(range_data['temp'].min() - 1),
+                                   max_value=float(range_data['temp'].max() + 1),
                                    value=float(data['temp'].mean()),
                                    step=0.1,
                                    format="%.1f",
                                    key="temp_input")
 
             humidity = st.number_input("Humidity (%)",
-                                       min_value=float(data['humidity'].min() - 5),
-                                       max_value=float(data['humidity'].max() + 5),
+                                       min_value=float(range_data['humidity'].min() - 5),
+                                       max_value=float(range_data['humidity'].max() + 5),
                                        value=float(data['humidity'].mean()),
                                        step=1.0,
                                        format="%.1f",
                                        key="humidity_input")
 
             layer_count = st.number_input("Layer Count",
-                                         min_value=int(data['layer_count'].min()),
-                                         max_value=int(data['layer_count'].max()),
+                                         min_value=int(range_data['layer_count'].min()),
+                                         max_value=int(range_data['layer_count'].max()),
                                          value=int(data['layer_count'].mean()),
                                          step=1,
                                          format="%d",
                                          key="layer_count_input")
 
             slicer_layer_height = st.number_input("Slicer Layer Height",
-                                                  min_value=float(data['slicer_layer_height'].min() - 0.1),
-                                                  max_value=float(data['slicer_layer_height'].max() + 0.1),
+                                                  min_value=float(range_data['slicer_layer_height'].min() - 0.1),
+                                                  max_value=float(range_data['slicer_layer_height'].max() + 0.1),
                                                   value=float(data['slicer_layer_height'].mean()),
                                                   step=0.1,
                                                   format="%.1f",
@@ -457,16 +689,16 @@ elif page == "Predictions":
 
         with col2:
             slicer_layer_width = st.number_input("Slicer Layer Width",
-                                                 min_value=float(data['slicer_layer_width'].min() - 0.1),
-                                                 max_value=float(data['slicer_layer_width'].max() + 0.1),
+                                                 min_value=float(range_data['slicer_layer_width'].min() - 0.1),
+                                                 max_value=float(range_data['slicer_layer_width'].max() + 0.1),
                                                  value=float(data['slicer_layer_width'].mean()),
                                                  step=0.1,
                                                  format="%.1f",
                                                  key="layer_width_input")
 
             slicer_nozzle_speed = st.number_input("Slicer Nozzle Speed",
-                                                  min_value=float(data['slicer_nozzle_speed'].min() - 1),
-                                                  max_value=float(data['slicer_nozzle_speed'].max() + 1),
+                                                  min_value=float(range_data['slicer_nozzle_speed'].min() - 1),
+                                                  max_value=float(range_data['slicer_nozzle_speed'].max() + 1),
                                                   value=float(data['slicer_nozzle_speed'].mean()),
                                                   step=1.0,
                                                   format="%.1f",
@@ -474,9 +706,9 @@ elif page == "Predictions":
 
             slicer_extrusion_multiplier = st.number_input("Extrusion Multiplier",
                                                           min_value=float(
-                                                              data['slicer_extrusion_multiplier'].min() - 0.1),
+                                                              range_data['slicer_extrusion_multiplier'].min() - 0.1),
                                                           max_value=float(
-                                                              data['slicer_extrusion_multiplier'].max() + 0.1),
+                                                              range_data['slicer_extrusion_multiplier'].max() + 0.1),
                                                           value=float(data['slicer_extrusion_multiplier'].mean()),
                                                           step=0.01,
                                                           format="%.2f",
@@ -497,130 +729,38 @@ elif page == "Predictions":
         if st.button("Calculate Prediction"):
             # Make prediction
             prediction = make_prediction(params, (width_model, height_model, cv_metrics))
+            prediction['model_label'] = model_label(setup)
 
             # Store prediction in session state
             st.session_state.prediction = prediction
 
-            # Display prediction results
-            st.subheader("Prediction Results")
-
-            result_col1, result_col2 = st.columns(2)
-
-            with result_col1:
-                st.metric("Predicted Avg Width", f"{prediction['width']:.2f} mm")
-                st.metric("Width Uncertainty", f"±{prediction['width_uncertainty']:.3f} mm")
-
-                # Create a simple visualization with confidence interval
-                width_range = (prediction['width'] - prediction['width_uncertainty'],
-                               prediction['width'] + prediction['width_uncertainty'])
-                st.markdown("**95% Confidence Interval:**")
-                # Use a normalized progress bar (clamp to 0-1 range)
-                normalized_width = min(1.0, max(0.0, prediction['width'] / 10.0))  # Normalize to reasonable range
-                st.progress(normalized_width)
-                st.markdown(f"**Range:** {width_range[0]:.2f} mm to {width_range[1]:.2f} mm")
-
-            with result_col2:
-                st.metric("Predicted Avg Height", f"{prediction['height']:.2f} mm")
-                st.metric("Height Uncertainty", f"±{prediction['height_uncertainty']:.3f} mm")
-
-                # Create a simple visualization with confidence interval
-                height_range = (prediction['height'] - prediction['height_uncertainty'],
-                                prediction['height'] + prediction['height_uncertainty'])
-                st.markdown("**95% Confidence Interval:**")
-                # Use a normalized progress bar (clamp to 0-1 range)
-                normalized_height = min(1.0, max(0.0, prediction['height'] / 5.0))  # Normalize to reasonable range
-                st.progress(normalized_height)
-                st.markdown(f"**Range:** {height_range[0]:.2f} mm to {height_range[1]:.2f} mm")
-
-            # Display model information
-            with st.expander("Model Details"):
-                st.subheader("Width Model")
-                st.markdown("**Kernel:**")
-                st.code(prediction['width_model_kernel'])
-                st.markdown("**Hyperparameters:**")
-                st.code(
-                    f"alpha: {prediction['width_model_alpha']:.10f} (noise level)\nnormalize_y: {prediction['width_model_normalize_y']}")
-
-                st.subheader("Height Model")
-                st.markdown("**Kernel:**")
-                st.code(prediction['height_model_kernel'])
-                st.markdown("**Hyperparameters:**")
-                st.code(
-                    f"alpha: {prediction['height_model_alpha']:.10f} (noise level)\nnormalize_y: {prediction['height_model_normalize_y']}")
-
-            # Add option to transfer these parameters to the "Add New Data" tab
-            st.subheader("Use these parameters for a new experiment")
-            transfer_button = st.button("Transfer to Add New Data", on_click=store_params_for_form)
+            show_prediction_results(prediction, "Prediction Results")
 
         # Display previous prediction if available and button wasn't pressed
         elif st.session_state.prediction is not None:
-            prediction = st.session_state.prediction
-
-            st.subheader("Previous Prediction Results")
-
-            result_col1, result_col2 = st.columns(2)
-
-            with result_col1:
-                st.metric("Predicted Avg Width", f"{prediction['width']:.2f} mm")
-                st.metric("Width Uncertainty", f"±{prediction['width_uncertainty']:.3f} mm")
-
-                # Create a simple visualization with confidence interval
-                width_range = (prediction['width'] - prediction['width_uncertainty'],
-                               prediction['width'] + prediction['width_uncertainty'])
-                st.markdown("**95% Confidence Interval:**")
-                # Use a normalized progress bar (clamp to 0-1 range)
-                normalized_width = min(1.0, max(0.0, prediction['width'] / 10.0))  # Normalize to reasonable range
-                st.progress(normalized_width)
-                st.markdown(f"**Range:** {width_range[0]:.2f} mm to {width_range[1]:.2f} mm")
-
-            with result_col2:
-                st.metric("Predicted Avg Height", f"{prediction['height']:.2f} mm")
-                st.metric("Height Uncertainty", f"±{prediction['height_uncertainty']:.3f} mm")
-
-                # Create a simple visualization with confidence interval
-                height_range = (prediction['height'] - prediction['height_uncertainty'],
-                                prediction['height'] + prediction['height_uncertainty'])
-                st.markdown("**95% Confidence Interval:**")
-                # Use a normalized progress bar (clamp to 0-1 range)
-                normalized_height = min(1.0, max(0.0, prediction['height'] / 5.0))  # Normalize to reasonable range
-                st.progress(normalized_height)
-                st.markdown(f"**Range:** {height_range[0]:.2f} mm to {height_range[1]:.2f} mm")
-
-            # Display model information
-            with st.expander("Model Details"):
-                st.subheader("Width Model")
-                st.markdown("**Kernel:**")
-                st.code(prediction['width_model_kernel'])
-                st.markdown("**Hyperparameters:**")
-                st.code(
-                    f"alpha: {prediction['width_model_alpha']:.10f} (noise level)\nnormalize_y: {prediction['width_model_normalize_y']}")
-
-                st.subheader("Height Model")
-                st.markdown("**Kernel:**")
-                st.code(prediction['height_model_kernel'])
-                st.markdown("**Hyperparameters:**")
-                st.code(
-                    f"alpha: {prediction['height_model_alpha']:.10f} (noise level)\nnormalize_y: {prediction['height_model_normalize_y']}")
-
-            # Add option to transfer these parameters to the "Add New Data" tab
-            st.subheader("Use these parameters for a new experiment")
-            transfer_button = st.button("Transfer to Add New Data", on_click=store_params_for_form)
+            show_prediction_results(st.session_state.prediction, "Previous Prediction Results")
     else:
-        st.info("No data available. Add data points to make predictions.")
+        st.info(f"No data in batch '{setup['target_batch_name']}'. Add data points to make predictions.")
 
 elif page == "Next Experiment":
     st.header("Next Experiment Suggestion")
+    st.caption(f"Model: **{model_label(setup)}** — suggestions are for batch "
+               f"**{setup['target_batch_name']}** (change in the sidebar)")
 
-    # Load data
-    data = get_data()
+    # Load data of the target batch
+    data = get_data(batch_id=setup['target_batch_id'])
 
     if not data.empty:
         # Train models if we haven't already
-        result = train_gpr_models(data)
-        if result is None or result[0] is None:
-            st.error("Failed to train models")
+        data, low_data, (width_model, height_model, cv_metrics), error = load_active_models(setup)
+        if error:
+            st.error(error)
             st.stop()
-        width_model, height_model, cv_metrics = result
+        suggestion_kwargs = {
+            'batch_id': setup['target_batch_id'],
+            'low_fidelity_batch_id': setup['low_batch_id'],
+            'model_type': MODEL_TYPES[setup['mode']]
+        }
 
         # Explanation
         st.markdown("""
@@ -679,8 +819,11 @@ elif page == "Next Experiment":
                         store_suggestion=True, 
                         suggestion_type="single_point",
                         target_height=target_height,
-                        target_width=target_width
+                        target_width=target_width,
+                        **suggestion_kwargs
                     )
+                    next_point['batch_id'] = setup['target_batch_id']
+                    next_point['model_label'] = model_label(setup)
                     st.session_state.next_experiment_point = next_point
         else:
             # Multiple point suggestion
@@ -691,8 +834,12 @@ elif page == "Next Experiment":
                     next_points = suggest_design_space_exploration(
                         data, (width_model, height_model), n_points=num_points,
                         target_height=target_height,
-                        target_width=target_width
+                        target_width=target_width,
+                        **suggestion_kwargs
                     )
+                    for point in next_points:
+                        point['batch_id'] = setup['target_batch_id']
+                        point['model_label'] = model_label(setup)
                     st.session_state.next_experiment_points = next_points
 
         # Display suggestion if available
@@ -701,6 +848,8 @@ elif page == "Next Experiment":
             st.info("💡 These parameters are optimized purely for best dimension accuracy (no exploration bias)")
 
             next_point = st.session_state.next_experiment_point
+            if next_point.get('model_label'):
+                st.caption(f"Generated with: {next_point['model_label']}")
 
             # Create columns for parameter display
             col1, col2, col3 = st.columns(3)
@@ -772,9 +921,7 @@ elif page == "Next Experiment":
 
             # Add button to use these parameters for a new experiment
             if st.button("Use These Parameters"):
-                # Find the suggestion ID for this point (most recent suggestion)
-                suggested_df = get_suggested_experiments(limit=1)
-                suggestion_id = suggested_df.iloc[0]['id'] if not suggested_df.empty else None
+                suggestion_id = next_point.get('suggestion_id')
                 
                 # Store parameters in session state with suggestion ID
                 store_suggestion_params_for_form(suggestion_id)
@@ -782,6 +929,8 @@ elif page == "Next Experiment":
 
         elif suggestion_type.startswith("Design Space Exploration") and hasattr(st.session_state, 'next_experiment_points'):
             st.subheader("Suggested Experiments")
+            if st.session_state.next_experiment_points and st.session_state.next_experiment_points[0].get('model_label'):
+                st.caption(f"Generated with: {st.session_state.next_experiment_points[0]['model_label']}")
 
             # Create tabs for each suggestion
             suggestion_tabs = st.tabs(
@@ -843,24 +992,137 @@ elif page == "Next Experiment":
 
                     # Use parameters button
                     if st.button(f"Use Parameters {i + 1}", key=f"use_params_{i}"):
-                        # Find the suggestion ID for this point (get recent suggestions and find matching one)
-                        suggested_df = get_suggested_experiments(limit=len(st.session_state.next_experiment_points))
-                        # Match based on parameters (since they might not be in exact order)
-                        suggestion_id = None
-                        if not suggested_df.empty:
-                            for _, row in suggested_df.iterrows():
-                                if (abs(row['temp'] - point['temp']) < 0.01 and 
-                                    abs(row['humidity'] - point['humidity']) < 0.001 and
-                                    abs(row.get('layer_count', 1) - point.get('layer_count', 1)) < 0.1 and
-                                    abs(row['slicer_layer_height'] - point['slicer_layer_height']) < 0.01):
-                                    suggestion_id = row['id']
-                                    break
-                        
                         # Store parameters in session state with suggestion ID
-                        store_history_suggestion_params_for_form(point, suggestion_id)
+                        store_history_suggestion_params_for_form(point, point.get('suggestion_id'))
                         st.rerun()
     else:
-        st.info("No data available. Add data points to generate experiment suggestions.")
+        st.info(f"No data in batch '{setup['target_batch_name']}'. Add data points to generate experiment suggestions.")
+
+elif page == "Model Comparison":
+    st.header("Single Batch vs Multi-Fidelity")
+    st.markdown(f"""
+    Checks whether a cheap **low-fidelity batch** (e.g. SiO₂) improves predictions for an expensive
+    **target batch** (e.g. MoSi₂), compared with a model trained on the target batch alone.
+
+    - **Single batch**: GPR trained on the target batch only
+    - **Multi-fidelity**: two-level AR1 model, `f_target(x) = ρ · f_low(x) + δ(x)` — a GPR on the low batch,
+      plus a scale factor ρ and a discrepancy GPR δ learned from the target batch
+
+    Both are evaluated with **leave-one-out over the target batch**: each target experiment is held out in turn,
+    the multi-fidelity model always keeps the full low batch. Requires at least {MIN_HIGH_POINTS} target and
+    {MIN_LOW_POINTS} low-fidelity experiments.
+    """)
+
+    batch_names = setup['batch_names']
+    if len(batch_names) < 2:
+        st.info("Only one batch exists. Create a second batch in **Data Explorer → Manage Batches** to compare.")
+        st.stop()
+
+    batch_ids = list(batch_names)
+    pair_col1, pair_col2 = st.columns(2)
+    with pair_col1:
+        default_low = setup['low_batch_id'] if setup['low_batch_id'] is not None else \
+            next(i for i in batch_ids if i != setup['target_batch_id'])
+        compare_low_id = st.selectbox("Low-fidelity batch (cheap)", batch_ids, index=batch_ids.index(default_low),
+                                      format_func=lambda i: batch_names[i], key="compare_low_id")
+    with pair_col2:
+        compare_high_id = st.selectbox("Target batch (expensive)", batch_ids,
+                                       index=batch_ids.index(setup['target_batch_id']),
+                                       format_func=lambda i: batch_names[i], key="compare_high_id")
+
+    if compare_low_id == compare_high_id:
+        st.warning("Select two different batches.")
+        st.stop()
+
+    low_data = get_data(batch_id=compare_low_id)
+    high_data = get_data(batch_id=compare_high_id)
+    comparison = compare_single_vs_multi(low_data, high_data)
+    if 'error' in comparison:
+        st.warning(comparison['error'])
+        st.stop()
+
+    st.caption(f"{comparison['n_low']} low-fidelity and {comparison['n_high']} target experiments")
+
+    # Overall recommendation
+    verdicts = {target: comparison[target]['verdict'] for target in ('width', 'height')}
+    if all(v == 'multi' for v in verdicts.values()):
+        st.success("✅ **Multi-fidelity is better for both width and height.** "
+                   f"The low-fidelity batch '{batch_names[compare_low_id]}' improves the predictions.")
+    elif any(v == 'single' for v in verdicts.values()):
+        worse = ', '.join(t for t, v in verdicts.items() if v == 'single')
+        st.error(f"⚠️ **Negative transfer for {worse}:** the single-batch model is better. "
+                 "The low-fidelity batch does not behave like the target batch in this respect.")
+    elif any(v == 'multi' for v in verdicts.values()):
+        better = ', '.join(t for t, v in verdicts.items() if v == 'multi')
+        st.info(f"Multi-fidelity is better for {better}; no clear difference for the other target.")
+    else:
+        st.info("No clear difference between the two models (MAE within 10%). "
+                "With this few target experiments, treat small differences as a tie.")
+
+    is_active_pair = (setup['mode'] == MULTI_FIDELITY and setup['low_batch_id'] == compare_low_id
+                      and setup['target_batch_id'] == compare_high_id)
+    if not is_active_pair:
+        st.button("Use multi-fidelity with these batches", on_click=use_batch_pair,
+                  args=(compare_low_id, compare_high_id),
+                  help="Switches the sidebar model setup, used by Predictions and Next Experiment")
+
+    metric_names = {
+        'mae': 'MAE (mm)',
+        'rmse': 'RMSE (mm)',
+        'r2': 'R²',
+        'coverage_95': '95% interval coverage',
+        'ci_half_width': 'Mean 95% interval half-width (mm)',
+        'nlpd': 'NLPD (lower is better)'
+    }
+    verdict_text = {'multi': 'Multi-fidelity better', 'single': 'Single batch better', 'tie': 'No clear difference'}
+
+    result_col1, result_col2 = st.columns(2)
+    for result_col, target in ((result_col1, 'width'), (result_col2, 'height')):
+        target_result = comparison[target]
+        with result_col:
+            st.subheader(target.title())
+            st.metric("Scale factor ρ", f"{target_result['rho']:.3f}", help=(
+                "Fitted on all target experiments. ρ ≈ 1: the batches respond alike; "
+                "ρ far from 1: proportional difference; ρ ≈ 0: the low batch carries little information."))
+            st.markdown(f"**Verdict:** {verdict_text[target_result['verdict']]}")
+            metrics_table = pd.DataFrame({
+                'Metric': list(metric_names.values()),
+                'Single batch': [target_result['metrics']['single'][k] for k in metric_names],
+                'Multi-fidelity': [target_result['metrics']['multi'][k] for k in metric_names]
+            })
+            st.dataframe(metrics_table.style.format(precision=3, na_rep='–'), use_container_width=True,
+                         hide_index=True)
+            st.plotly_chart(create_loo_plot(target_result, f"{target.title()}: leave-one-out predictions"),
+                            use_container_width=True)
+            st.plotly_chart(create_fidelity_plot(target_result, f"{target.title()}: target vs low-fidelity GP"),
+                            use_container_width=True)
+
+    with st.expander("How to read this"):
+        st.markdown("""
+        - **MAE / RMSE**: held-out prediction error on the target batch. The verdict requires a 10% MAE difference.
+        - **95% interval coverage**: share of held-out experiments inside the predicted 95% interval. It should be
+          close to 0.95 — multi-fidelity usually narrows the intervals, which only helps if coverage holds.
+        - **NLPD**: negative log predictive density; rewards accurate predictions with honest uncertainty.
+        - **Target vs low-fidelity GP**: each target experiment against the low-batch model's prediction at the
+          same parameters. A roughly straight cloud supports the linear AR1 link; a curved or scattered cloud means
+          the batches behave differently and multi-fidelity may not help.
+        - With few target experiments, leave-one-out results are noisy — the learning curve below is more robust.
+        """)
+
+    st.subheader("Learning Curve")
+    st.markdown("Test error vs number of target experiments used for training (random subsets, rest used for "
+                "testing). Multi-fidelity typically helps most with few target experiments; the curves "
+                "converge once the target batch alone is large enough.")
+    pair_key = (compare_low_id, compare_high_id)
+    if st.button("Compute Learning Curve"):
+        st.session_state.learning_curve_pair = pair_key
+    if st.session_state.get('learning_curve_pair') == pair_key:
+        curves = learning_curve(low_data, high_data)
+        curve_col1, curve_col2 = st.columns(2)
+        for curve_col, target in ((curve_col1, 'width'), (curve_col2, 'height')):
+            with curve_col:
+                st.plotly_chart(create_learning_curve_plot(curves[target], f"{target.title()}: learning curve"),
+                                use_container_width=True)
 
 elif page == "Add New Data":
     st.header("Add New Data Point")
@@ -886,13 +1148,14 @@ elif page == "Add New Data":
         st.write(f"- Layer Width: {st.session_state.get('stored_layer_width', 'Not set')}")
         st.write(f"- Nozzle Speed: {st.session_state.get('stored_nozzle_speed', 'Not set')}")
         st.write(f"- Extrusion Multiplier: {st.session_state.get('stored_extrusion_multiplier', 'Not set')}")
+        st.write(f"- Batch: {st.session_state.get('stored_batch_id', 'Not set')}")
         
         # Manual clear button for testing
         if st.button("Clear stored parameters"):
             stored_params_to_clear = [
                 'stored_temp', 'stored_humidity', 'stored_layer_count',
                 'stored_layer_height', 'stored_layer_width', 'stored_nozzle_speed', 
-                'stored_extrusion_multiplier', 'selected_suggestion_id', 
+                'stored_extrusion_multiplier', 'stored_batch_id', 'selected_suggestion_id', 
                 'prefilled_from_suggestion', 'prefilled_from_prediction'
             ]
             for param in stored_params_to_clear:
@@ -925,6 +1188,9 @@ elif page == "Add New Data":
         st.write(f"- Default Nozzle Speed: {default_nozzle_speed}")
         st.write(f"- Default Extrusion Multiplier: {default_extrusion_multiplier}")
     
+    # Batch defaults to the one the parameters came from, otherwise the sidebar target batch
+    default_batch_id = st.session_state.get('stored_batch_id') or setup['target_batch_id']
+
     # Determine default suggestion selection
     default_suggestion = st.session_state.get('selected_suggestion_id', None)
 
@@ -961,8 +1227,19 @@ elif page == "Add New Data":
                 default_layer_width = suggestion_data['slicer_layer_width']
                 default_nozzle_speed = suggestion_data['slicer_nozzle_speed']
                 default_extrusion_multiplier = suggestion_data['slicer_extrusion_multiplier']
+                default_batch_id = suggestion_data['batch_id'] or default_batch_id
         else:
             selected_suggestion_id = None
+
+        batch_ids = list(setup['batch_names'])
+        new_batch_id = st.selectbox(
+            "Batch",
+            batch_ids,
+            index=batch_ids.index(int(default_batch_id)) if int(default_batch_id) in batch_ids else 0,
+            format_func=lambda i: setup['batch_names'][i],
+            help="Ink batch this experiment was printed with. Create batches in Data Explorer → Manage Batches.",
+            key="form_batch_id"
+        )
         
         # Create two columns for the form layout
         form_col1, form_col2 = st.columns(2)
@@ -1012,7 +1289,8 @@ elif page == "Add New Data":
                 'slicer_layer_width': new_layer_width,
                 'slicer_nozzle_speed': new_nozzle_speed,
                 'slicer_extrusion_multiplier': new_extrusion_multiplier,
-                'suggestion_id': selected_suggestion_id
+                'suggestion_id': selected_suggestion_id,
+                'batch_id': new_batch_id
             }
 
             # Validate the data point
@@ -1029,7 +1307,7 @@ elif page == "Add New Data":
                 stored_params_to_clear = [
                     'stored_temp', 'stored_humidity', 'stored_layer_count',
                     'stored_layer_height', 'stored_layer_width', 'stored_nozzle_speed', 
-                    'stored_extrusion_multiplier', 'selected_suggestion_id', 
+                    'stored_extrusion_multiplier', 'stored_batch_id', 'selected_suggestion_id', 
                     'prefilled_from_suggestion', 'prefilled_from_prediction'
                 ]
                 
@@ -1056,12 +1334,12 @@ elif page == "Optimization History":
         # Display summary statistics
         st.subheader("Summary Statistics")
         
-        # Group by dataset size to see how suggestions improved over time
-        grouped = suggested_df.groupby('dataset_size').agg({
+        # Group by batch and dataset size to see how suggestions improved over time
+        grouped = suggested_df.groupby(['batch_name', 'dataset_size']).agg({
             'total_mismatch': ['mean', 'min', 'std'],
             'id': 'count'
         }).reset_index()
-        grouped.columns = ['dataset_size', 'avg_mismatch', 'min_mismatch', 'std_mismatch', 'suggestion_count']
+        grouped.columns = ['batch', 'dataset_size', 'avg_mismatch', 'min_mismatch', 'std_mismatch', 'suggestion_count']
         
         # Display the summary table
         st.dataframe(grouped)
@@ -1070,7 +1348,15 @@ elif page == "Optimization History":
         st.subheader("Suggested Experiments Data")
         
         # Add filters
-        col1, col2 = st.columns(2)
+        col0, col1, col2 = st.columns(3)
+        with col0:
+            batch_options = sorted(suggested_df['batch_name'].dropna().unique())
+            selected_batch = st.selectbox(
+                "Filter by Batch",
+                options=["All"] + batch_options,
+                index=0
+            )
+
         with col1:
             dataset_sizes = sorted(suggested_df['dataset_size'].unique())
             selected_size = st.selectbox(
@@ -1089,6 +1375,9 @@ elif page == "Optimization History":
         
         # Apply filters
         filtered_df = suggested_df.copy()
+        if selected_batch != "All":
+            filtered_df = filtered_df[filtered_df['batch_name'] == selected_batch]
+
         if selected_size != "All":
             filtered_df = filtered_df[filtered_df['dataset_size'] == selected_size]
         
@@ -1114,6 +1403,9 @@ elif page == "Optimization History":
                             st.write(f"**Suggestion #{row['id']}**")
                             st.write(f"📊 Dataset: {row['dataset_size']} records")
                             st.write(f"🔧 Type: {row['suggestion_type']}")
+                            st.write(f"🧪 Batch: {row['batch_name']}")
+                            if row.get('model_type') == 'multi_fidelity':
+                                st.write(f"🔗 Multi-fidelity from: {row['low_fidelity_batch_name']}")
                             if pd.notna(row.get('timestamp')):
                                 st.write(f"⏰ {row['timestamp'][:16]}")
                             # Display targets if available

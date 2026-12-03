@@ -9,7 +9,8 @@ from database import add_suggested_experiment
 
 def suggest_next_experiment(data, models, bounds=None, n_calls=100, previous_points=None, diversity_weight=0.0,
                            store_suggestion=True, suggestion_type="single_point", include_uncertainty=None,
-                           target_height=None, target_width=None):
+                           target_height=None, target_width=None, batch_id=None, low_fidelity_batch_id=None,
+                           model_type="single_batch"):
     """
     Suggest the next experiment point using Bayesian optimization to minimize
     the difference between target dimensions and actual printed dimensions.
@@ -25,8 +26,9 @@ def suggest_next_experiment(data, models, bounds=None, n_calls=100, previous_poi
     can easily control while maintaining prediction accuracy
 
     Args:
-        data: DataFrame containing the existing experiment data
-        models: Tuple of (width_model, height_model) GPR models
+        data: DataFrame containing the existing experiment data of the target batch
+        models: Tuple of (width_model, height_model) GPR models - single-batch GPRs or
+                multi-fidelity AR1 models (same predict interface)
         bounds: Dictionary of parameter bounds for optimization
         n_calls: Number of iterations for the optimization
         previous_points: List of previously suggested points to avoid
@@ -36,9 +38,13 @@ def suggest_next_experiment(data, models, bounds=None, n_calls=100, previous_poi
         include_uncertainty: Whether to include uncertainty penalty (None = auto-decide based on suggestion_type)
         target_height: Target height in mm (e.g., 1.2mm for 80% of 1.5mm slicer height)
         target_width: Target width in mm (e.g., 2.0mm to match slicer width)
+        batch_id: Target batch, stored with the suggestion
+        low_fidelity_batch_id: Low-fidelity batch of a multi-fidelity model, stored with the suggestion
+        model_type: 'single_batch' or 'multi_fidelity', stored with the suggestion
 
     Returns:
         Dictionary containing the suggested parameters for the next experiment
+        (with 'suggestion_id' when stored)
     """
     width_model, height_model = models
     
@@ -282,25 +288,31 @@ def suggest_next_experiment(data, models, bounds=None, n_calls=100, previous_poi
     # Store suggestion in the database with dataset size if requested
     if store_suggestion:
         dataset_size = len(data)
-        add_suggested_experiment(suggested_point, dataset_size, suggestion_type)
+        suggested_point['suggestion_id'] = add_suggested_experiment(
+            suggested_point, dataset_size, suggestion_type,
+            batch_id=batch_id, low_fidelity_batch_id=low_fidelity_batch_id, model_type=model_type
+        )
 
     return suggested_point
 
 
 def suggest_design_space_exploration(data, models, bounds=None, n_points=5, n_calls=60,
-                                    target_height=None, target_width=None):
+                                    target_height=None, target_width=None, batch_id=None,
+                                    low_fidelity_batch_id=None, model_type="single_batch"):
     """
     Suggest multiple points to explore the design space using Bayesian optimization
     to minimize dimensional errors between target dimensions and print outcomes.
 
     Args:
-        data: DataFrame containing the existing experiment data
-        models: Tuple of (width_model, height_model) GPR models
+        data: DataFrame containing the existing experiment data of the target batch
+        models: Tuple of (width_model, height_model) GPR models (single-batch or multi-fidelity)
         bounds: Dictionary of parameter bounds for optimization
         n_points: Number of points to suggest
         n_calls: Number of iterations for each optimization
         target_height: Target height in mm (e.g., 1.2mm)
         target_width: Target width in mm (e.g., 2.0mm)
+        batch_id, low_fidelity_batch_id, model_type: Stored with each suggestion
+            (see suggest_next_experiment)
 
     Returns:
         List of dictionaries containing suggested parameters
@@ -342,7 +354,10 @@ def suggest_design_space_exploration(data, models, bounds=None, n_points=5, n_ca
             suggestion_type="design_space_exploration",  # Properly label them
             include_uncertainty=True,  # Keep uncertainty for exploration mode
             target_height=target_height,
-            target_width=target_width
+            target_width=target_width,
+            batch_id=batch_id,
+            low_fidelity_batch_id=low_fidelity_batch_id,
+            model_type=model_type
         )
 
         suggested_points.append(next_point)

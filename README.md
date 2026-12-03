@@ -19,6 +19,7 @@ This tool addresses a critical challenge in robocasting: achieving precise dimen
 - Suggest optimal next experiment parameters using Bayesian optimization
 - Minimize mismatch between target dimensions and actual printed structures
 - Track optimization history and link suggestions to experimental results
+- Transfer knowledge between ink batches with a two-level multi-fidelity GPR: many cheap experiments (e.g. SiO₂) inform a few expensive ones (e.g. MoSi₂)
 
 **Scientific Innovation:** Focuses optimization on the **3 most impactful parameters** identified through machine learning analysis ([Mediukh et al., 2024](https://doi.org/10.5281/zenodo.17782507)): nozzle speed, extrusion multiplier, and layer count. This targeted approach achieves efficient optimization while maintaining prediction quality.
 
@@ -38,8 +39,10 @@ This tool addresses a critical challenge in robocasting: achieving precise dimen
   - [3. Next Experiment](#3-next-experiment)
   - [4. Add New Data](#4-add-new-data)
   - [5. Optimization History](#5-optimization-history)
+  - [6. Batches and Multi-Fidelity](#6-batches-and-multi-fidelity)
 - [Methodology](#methodology)
   - [Gaussian Process Regression](#gaussian-process-regression)
+  - [Multi-Fidelity GPR (Two-Level AR1)](#multi-fidelity-gpr-two-level-ar1)
   - [Bayesian Optimization](#bayesian-optimization)
   - [Model Performance](#model-performance)
 - [Parameter Descriptions](#parameter-descriptions)
@@ -62,6 +65,8 @@ This tool addresses a critical challenge in robocasting: achieving precise dimen
 - **📈 Interactive Visualization**: Real-time Plotly charts for parameter relationships
 - **🐳 Docker Support**: Containerized deployment with persistent data volumes
 - **🔗 Suggestion Tracking**: Link experimental results to optimization suggestions for closed-loop validation
+- **🧪 Batches**: Group experiments by ink (material, powder, particle size); models are trained per batch
+- **🪜 Multi-Fidelity**: Two-level AR1 co-kriging from a cheap low-fidelity batch to an expensive target batch, with a leave-one-out comparison against the single-batch model to detect negative transfer
 - **📉 Uncertainty Quantification**: 95% confidence intervals on all predictions
 
 ---
@@ -74,6 +79,9 @@ gpr_wrapper/
 ├── models.py                   # GPR training, cross-validation, and prediction
 ├── database.py                 # SQLite operations (experiments + suggestions)
 ├── next_point.py               # Bayesian optimization algorithms
+├── multi_fidelity.py           # Two-level AR1 multi-fidelity GPR and model comparison
+├── docs/
+│   └── multi_fidelity.md      # Implementation notes: batches and multi-fidelity GPR
 ├── visualization.py            # Plotly scatter plots and summary statistics
 ├── auth.py                     # User authentication logic
 ├── auth_db.py                  # User database management
@@ -177,6 +185,8 @@ streamlit run app.py
   - Height vs Extrusion Multiplier
 - **Archive records**: Soft-delete experiments to exclude from model training while preserving data
 - **Show archived**: Toggle to view archived records
+- **Batch filter**: Show all batches (charts colored by batch) or a single batch
+- **Manage Batches**: Create and edit batches, and move experiments between batches
 - **Clear cache**: Force reload if experiencing data issues
 
 **Why archiving matters:** Use archiving to:
@@ -189,8 +199,8 @@ streamlit run app.py
 **Navigate to:** Predictions tab
 
 **Workflow:**
-1. **Model training**: Automatically trains GPR models on all non-archived data
-2. **Performance metrics**: View 5-fold cross-validation results (MAE and R² for width/height)
+1. **Model training**: Automatically trains the model selected in the sidebar (see [Batches and Multi-Fidelity](#6-batches-and-multi-fidelity)) on non-archived data
+2. **Performance metrics**: View cross-validation results (MAE and R² for width/height; 5-fold, or leave-one-out for batches with fewer than 10 experiments). For a multi-fidelity model: the scale factor ρ and the leave-one-out MAE compared with the single-batch model
 3. **Enter parameters**: Input process parameters using sliders/number inputs
    - Temperature, humidity (environmental)
    - Layer count, layer height, layer width (slicer settings)
@@ -296,6 +306,33 @@ Use when you want **multiple** diverse experiments that explore the parameter sp
 
 **Why this matters:** Track how your optimization strategy evolves as you collect more data. Early suggestions might be exploratory (high uncertainty), while later suggestions focus on fine-tuning (low mismatch).
 
+Each suggestion records its target batch and model (single batch or multi-fidelity with its low-fidelity batch); the history can be filtered by batch.
+
+### 6. Batches and Multi-Fidelity
+
+A **batch** groups experiments printed with the same ink: material, powder, particle size. Batches can differ in material (cheap SiO₂ vs expensive MoSi₂) or only in the powder (MoSi₂ with two particle sizes). Existing data is placed in `Batch 1` automatically.
+
+**Model Setup (sidebar)** — used by Predictions and Next Experiment:
+- **Target batch**: the batch predictions and suggestions are made for
+- **Model**:
+  - *Single batch*: GPR trained on the target batch only
+  - *Multi-fidelity*: pick a **low-fidelity batch** — many cheap experiments that inform the target batch (see [Multi-Fidelity GPR](#multi-fidelity-gpr-two-level-ar1)). Exactly two batches are used: low → target.
+
+**Typical workflow:**
+1. Create a batch for the cheap proxy ink (Data Explorer → Manage Batches) and print a space-filling set of experiments across the parameter range
+2. Create a batch for the target ink and print a few experiments (≥ 3), ideally at parameters also printed with the proxy ink
+3. Open **Model Comparison** to check whether multi-fidelity beats the single-batch model on the target batch
+4. If it does, click *Use multi-fidelity with these batches* and continue with Next Experiment; new target experiments go into the target batch
+
+**Model Comparison page:**
+- **Verdict**: multi-fidelity better, single batch better (negative transfer: the low batch hurts), or no clear difference (MAE within 10%)
+- **Metrics** (leave-one-out over the target batch; 10-fold above 15 experiments): MAE, RMSE, R², 95% interval coverage, mean interval width, NLPD
+- **Scale factor ρ**: ≈ 1 the batches respond alike, far from 1 proportional difference, ≈ 0 the low batch carries little information
+- **Plots**: held-out predictions vs measurements for both models; target measurements vs the low-fidelity GP prediction (a straight cloud supports the linear AR1 link)
+- **Learning curve** (on demand): test MAE vs number of target experiments used for training — multi-fidelity typically helps most with few target experiments
+
+Minimum sizes: 3 target-batch and 5 low-fidelity experiments.
+
 ---
 
 ## Methodology
@@ -326,6 +363,25 @@ model = GaussianProcessRegressor(
 - Targets: `avg_width = mean(width_1, width_2, width_3)`, `avg_height = mean(height_1, height_2, height_3)`
 - Feature scaling: StandardScaler (zero mean, unit variance)
 - No hyperparameter tuning: Fixed kernel hyperparameters for consistency
+
+### Multi-Fidelity GPR (Two-Level AR1)
+
+Recursive autoregressive co-kriging (Kennedy & O'Hagan, 2000; recursive formulation of Le Gratiet & Garnier, 2014):
+
+```
+f_target(x) = ρ · f_low(x) + δ(x)
+```
+
+- **GP_low**: GPR trained on the low-fidelity batch only
+- **ρ** (scale factor) and **δ(x)** (discrepancy GPR): trained on the target batch only, on the residuals `y_target − ρ · GP_low(x)`
+- Both GPRs use the same kernel and settings as the single-batch model; features are scaled with one scaler fitted on both batches
+- **ρ** is the MAP estimate in [0, 3]: marginal likelihood of δ plus a weakly-informative prior ρ ~ N(1, 0.5²). The prior keeps ρ stable when the target batch cannot identify it (e.g. when the low-fidelity predictions barely vary over the target experiments) and is outweighed by the data otherwise
+- **Prediction**: `mean = ρ · μ_low(x) + μ_δ(x)`, `var = ρ² · σ²_low(x) + σ²_δ(x)`, where σ²_low excludes the low batch's measurement noise
+- The design does not need to be nested — GP_low is evaluated at any target parameters — but target experiments at parameters also printed with the low-fidelity ink give the cleanest estimate of ρ and δ
+
+**Validation:** for each held-out target experiment, the single-batch GPR is trained on the remaining target experiments and the multi-fidelity model on the full low-fidelity batch plus the remaining target experiments.
+
+Implementation details, design decisions and verification results: [docs/multi_fidelity.md](docs/multi_fidelity.md).
 
 ### Bayesian Optimization
 
@@ -360,7 +416,7 @@ Rationale: These parameters have lower predictive importance and are often const
 
 ### Model Performance
 
-**Evaluation:** 5-fold cross-validation on the training dataset
+**Evaluation:** 5-fold cross-validation on the training dataset (leave-one-out for batches with fewer than 10 experiments; R² is then computed over the pooled held-out predictions)
 
 **Metrics:**
 - **MAE (Mean Absolute Error)**: Average absolute prediction error (mm)
@@ -427,7 +483,7 @@ To use a different dataset:
 3. Delete `data/robocasting.db` (if it exists)
 4. Run the application—it will auto-import your data
 
-**Note:** The database schema supports additional metadata columns (`id`, `suggestion_id`, `archived`) which are added automatically. These are not required in your CSV.
+**Note:** The database schema supports additional metadata columns (`id`, `suggestion_id`, `archived`, `batch_id`) which are added automatically. These are not required in your CSV; imported records are placed in `Batch 1`.
 
 ---
 
