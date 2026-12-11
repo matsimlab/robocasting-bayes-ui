@@ -2,7 +2,7 @@
 
 *2026-12-04 · Nazarii Mediukh*
 
-Using the 2025 SiO₂ grid (57 prints) as low-fidelity data improves **height** prediction for the 2026 SiO₂ batch: leave-one-out MAE 0.095 vs 0.123 mm, lower in 10 of 13 replicates, with better-calibrated intervals. For **width**, it helps only when 2–3 target experiments are available. From 4 onwards the single-batch model is more accurate (0.247 vs 0.368 mm with 7), and the app's comparison correctly flags negative transfer in 12 of 13 replicates.
+Using the 2025 SiO₂ grid (58 prints) as low-fidelity data improves **height** prediction for the 2026 SiO₂ batch: leave-one-out MAE 0.095 vs 0.123 mm, lower in 10 of 13 replicates, with better-calibrated intervals. For **width**, it helps only when 2–3 target experiments are available. From 4 onwards the single-batch model is more accurate (0.247 vs 0.368 mm with 7), and the app's comparison correctly flags negative transfer in 12 of 13 replicates.
 
 Three alternative multi-fidelity models (input-dependent ρ, NARGP-style, kernel transfer) don't change this: none beats the single-batch model on width with 7 points. One of them, borrowing only the kernel length-scale from the 2025 batch, gives the best width predictions with 4–5 target points.
 
@@ -12,9 +12,9 @@ No MoSi₂ data exists yet. Both batches are SiO₂ printed nine months apart, s
 
 ## Setup
 
-Each replicate trains on all 57 low-fidelity prints and 8 target points. It is evaluated by leave-one-out over the 8 target settings.
+Each replicate trains on all 58 low-fidelity prints and 8 target points. It is evaluated by leave-one-out over the 8 target settings.
 
-- **Low fidelity:** SiO₂ grid printed on 12 Aug 2025 (`raw_data/low.csv`): speed 3–22 mm/s, extrusion multiplier 0.4–0.8, 1–3 layers, 57 prints.
+- **Low fidelity:** SiO₂ grid printed on 12 Aug 2025 (`raw_data/low.csv`): speed 3–22 mm/s, extrusion multiplier 0.4–0.8, 1–3 layers, 58 prints.
 - **Target ("high"):** SiO₂ printed on 25 May 2026 (`raw_data/high.xlsx`): 8 settings, single layer. Each setting was printed as 13 consecutive strips.
 - **Replicates:** strip *k* of every setting forms one target dataset of 8 points, giving 13 replicate datasets.
 - **Models compared:**

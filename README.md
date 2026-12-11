@@ -1,12 +1,14 @@
 # Bayesian Optimization Tool for Robocasting Parameter Selection
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.17886407.svg)](https://doi.org/10.5281/zenodo.17886407)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.17886406.svg)](https://doi.org/10.5281/zenodo.17886406)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 Interactive web application for optimizing robocasting (direct ink writing) experiments using Gaussian Process Regression and Bayesian optimization. This tool enables systematic parameter selection to minimize dimensional mismatch between target and printed structures.
 
 Authors: Nazarii Mediukh, Vladyslav Naumenko, Anton Krasikov, Vladyslav Bilyi, Oleksandr Vasiliev, Ostap Zgalat-Lozynskyi. 
-Institution: Institute for Problems of Materials Science, National Academy of Sciences of Ukraine
+Institution: Institute for Problems of Materials Science, National Academy of Sciences of Ukraine  
+Version: 1.1 (2026-12-11)
+
 ---
 
 ## Overview
@@ -47,6 +49,7 @@ This tool addresses a critical challenge in robocasting: achieving precise dimen
   - [Model Performance](#model-performance)
 - [Parameter Descriptions](#parameter-descriptions)
 - [Initial Dataset](#initial-dataset)
+- [Datasets](#datasets)
 - [Contributing](#contributing)
 - [Citation](#citation)
 - [License](#license)
@@ -94,6 +97,11 @@ gpr_wrapper/
 ├── CITATION.cff                # Citation metadata
 ├── README.md                   # This file
 ├── cleaned_df.csv              # Initial dataset (auto-imported)
+├── raw_data/                   # Experimental datasets (see Datasets)
+│   ├── low.csv                # SiO₂ series 2025: 58 prints
+│   ├── high.xlsx              # SiO₂ series 2026: original lab spreadsheet
+│   └── high.csv               # SiO₂ series 2026: 8 settings × 13 strips
+├── analysis/                   # Multi-fidelity validation scripts, report and results
 ├── data/
 │   └── robocasting.db         # SQLite database (generated at runtime)
 │   └── robocasting_auth.db    # SQLite database for auth (generated at runtime)
@@ -487,6 +495,26 @@ To use a different dataset:
 
 ---
 
+## Datasets
+
+`raw_data/` holds the experimental data behind the [multi-fidelity validation](analysis/mf_validation_report.md). Both series were printed with SiO₂ ink at the Institute for Problems of Materials Science (NASU) using a 2 mm nozzle, a 1.5 mm slicer layer height and a 2 mm slicer line width.
+
+| File | Series | Records | Description |
+| --- | --- | --- | --- |
+| `low.csv` | SiO₂, printed 12 Aug 2025 | 58 prints | Grid over nozzle speed 3–22 mm/s, extrusion multiplier 0.4–0.8 and 1–3 layers; 21 °C, 44% RH. Same measurements as `cleaned_df.csv`, plus `number`, `date` and `nozzle_diameter` |
+| `high.xlsx` | SiO₂, printed 25 May 2026 | 104 strips | Original lab spreadsheet: Ukrainian column titles in row 1, column names in row 2. Speed and extrusion multiplier are not recorded in it |
+| `high.csv` | SiO₂, printed 25 May 2026 | 104 strips | `high.xlsx` converted by `analysis/convert_high.py`: 8 settings (`number` 0–7), each printed as 13 consecutive strips (`strip` 1–13, in print order). Speed and multiplier come from the print protocol for each setting. Single layer; temperature and humidity were not recorded |
+
+**Columns** (same names in all files, as in [Parameter Descriptions](#parameter-descriptions)):
+- `number`: print or setting number. `strip` (2026 only): strip position in the print sequence. `date`: print date (`low.csv`: M/D/YY; `high.csv`: ISO 8601).
+- `height_1`–`height_3`, `width_1`–`width_3`: three measurements of line height and width along each print, in mm.
+- `temp` (°C) and `humidity` (% RH): ambient conditions; empty when not recorded.
+- `layer_count`, `slicer_layer_height` (mm), `slicer_layer_width` (mm), `slicer_nozzle_speed` (mm/s), `slicer_extrusion_multiplier`, `nozzle_diameter` (mm): print settings.
+
+The data are released under the repository's [MIT License](LICENSE) and archived on Zenodo with every release (see the DOI badge above). Please cite this repository when you reuse them ([CITATION.cff](CITATION.cff)).
+
+---
+
 ## Contributing
 
 Contributions to improve the application are welcome! We follow standard GitHub workflow:
@@ -537,4 +565,4 @@ Institution: Institute for Problems of Materials Science, National Academy of Sc
 ## Acknowledgments
 
 - **Institution:** Institute for Problems of Materials Science, National Academy of Sciences of Ukraine
-- **Funding:** The work was supported by the Ukrainian Ministry of Education and Science under project number M/19-2024
+- **Funding:** The work was supported by the Ministry of Education and Science of Ukraine under projects No. M/19-2024 and M/47-2026

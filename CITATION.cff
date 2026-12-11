@@ -2,6 +2,15 @@ cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 type: software
 title: "Bayesian Optimization Tool for Robocasting Parameter Selection"
+version: "1.1"
+date-released: "2026-12-11"
+abstract: >-
+  Interactive web application for optimizing robocasting (direct ink writing)
+  experiments with Gaussian process regression and Bayesian optimization,
+  including two-level multi-fidelity GPR across experiment batches. Includes
+  the SiO2 printing datasets of 2025 and 2026 used to validate it. The work was
+  supported by the Ministry of Education and Science of Ukraine under projects
+  No. M/19-2024 and M/47-2026.
 authors:
   - family-names: "Mediukh"
     given-names: "Nazarii"
